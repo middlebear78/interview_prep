@@ -1,0 +1,9 @@
+# Subproject repos — these have their own git remotes; keep them out of this notes repo
+/nexara/
+/portfolio/
+
+# macOS / editor cruft
+.DS_Store
+*.swp
+.idea/
+.vscode/
