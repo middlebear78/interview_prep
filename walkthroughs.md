@@ -229,3 +229,128 @@ Together they give the browser its padlock: TLS scrambles the traffic so nobody 
 - AWS trail + identity-based access (no static keys): documented in `secrets_inventory.md`.
 - When: Nexara's record is written live during every incident (at propose → approve → execute); git commits happen on every cluster change; CloudTrail logs continuously.
 
+---------------
+
+## NAT Gateway and Subnets
+
+**What it is** — Both are parts of our private slice of AWS's network (a "VPC"), set up by Terraform — they're config, not programs we run (AWS does the actual routing).
+- **Subnets** are slices of that private network's address range, each one pinned to a single data-centre building (AWS calls these "Availability Zones"). We split them into **public** subnets (allowed to talk to the internet directly) and **private** subnets (hidden — no direct internet).
+- A **NAT Gateway** is an AWS managed service (Amazon runs it) that acts as a **one-way outbound door**: machines in the private subnets can reach OUT to the internet through it (to download updates and container images), but nothing on the internet can reach IN to them.
+- Analogy: the private subnets are a secure back office with no public entrance; the NAT Gateway is the staff-only side door they use to step out for supplies — deliveries can't come in through it.
+
+**How it works**
+- We carve the network's address range into 6 subnets — a public one and a private one in each of 3 data-centre buildings.
+- The public subnets get a routing rule pointing at the **Internet Gateway** (the network's two-way door to the internet), so things there can be reached from the internet — this is where our public load balancer sits.
+- The cluster's worker machines run in the **private** subnets, with no public addresses, so they can't be reached from the internet at all.
+- When a private machine needs to reach out (pull a container image, call an API), its routing rule sends that internet-bound traffic to the **NAT Gateway**, which lives in a public subnet.
+- The NAT Gateway forwards the request to the internet under its own fixed public address and relays the reply back — but it refuses any connection that the internet tries to start inward.
+- Cost trick: traffic to AWS's own file storage (S3) takes a separate **free** route (an "S3 gateway") instead of the NAT, because the NAT charges per gigabyte and our container images (pulled every rebuild) are stored in S3.
+
+**In our project** — Our network is `10.0.0.0/16` spread across **3 data-centre buildings** (chosen automatically, not hardcoded). Three **private** subnets (`10.0.1.0/24`, `.2.0/24`, `.3.0/24`) hold the EKS worker machines; three **public** subnets (`10.0.101.0/24`, `.102`, `.103`) hold the internet-facing load balancer. The subnets are labelled so Kubernetes knows where to place a public load balancer vs an internal one. We deliberately run **exactly one** NAT Gateway (in the first public subnet) — a known single point of failure: if that building's NAT went down, all private machines would lose their way out. We accept that to save money (a NAT in each of the 3 buildings would triple the cost, ~$33/month each) on a platform that's rebuilt daily anyway. The free S3-gateway route keeps the heavy image-pull traffic off the NAT so each daily rebuild doesn't rack up per-gigabyte charges.
+
+**Where & when it's implemented**
+- `portfolio/infra/modules/networking/main.tf` — the whole thing: `aws_vpc.main` (`10.0.0.0/16`); `aws_subnet.private` ×3 (`10.0.1–3.0/24`, labelled for internal load balancers) and `aws_subnet.public` ×3 (`10.0.101–103.0/24`, auto-assign public address, labelled for public load balancers); `aws_internet_gateway.main`; `aws_eip.nat` + `aws_nat_gateway.main` (exactly one, in `public[0]`); the public routing rules → Internet Gateway and the private routing rules → NAT Gateway; `aws_vpc_endpoint.s3` (the free S3 route, attached to the private routing rules).
+- When: created at cluster bring-up by `terraform apply`, before the EKS cluster (its worker machines launch into the private subnets). Torn down and rebuilt every day; the 3 buildings are picked dynamically from whatever's available in the region.
+
+---------------
+
+## Public vs Private Subnet — the difference
+
+**What it is** — This is the **actual technical difference** between a public and a private subnet. The key thing: a subnet is **not** inherently one or the other — an AWS subnet is just a slice of network addresses, and what makes it "public" or "private" is purely **which routing rules it's wired to** and whether new machines in it get a public address. There's no "public" switch on the subnet itself.
+- Plainly: same kind of box — the only difference is the door it's wired to. A public subnet is wired so internet traffic can flow both ways; a private subnet is wired so traffic can only go out (through the NAT), and nothing comes in. (See also the **NAT Gateway and Subnets** entry.)
+
+**How it works** (what actually decides it)
+- Every subnet is attached to a **route table** — a short list of "to reach address range X, send the traffic to Y."
+- A subnet is **public** when its route table has the rule "anything bound for the internet (`0.0.0.0/0`) → the **Internet Gateway**" (the two-way internet door).
+- A subnet is **private** when that same internet rule points to the **NAT Gateway** instead (outbound only) — so there's no path in from the internet.
+- A public subnet also turns on **auto-assign-a-public-address**, so machines launched there get a public address; private subnets leave it off, so their machines have internal addresses only.
+- So to tell them apart you don't inspect the subnet — you look at **where its route table sends `0.0.0.0/0`** (Internet Gateway = public, NAT Gateway = private).
+
+**In our project** — We have three of each, one pair per data-centre building, and the difference comes down to exactly two settings in Terraform:
+1. **Which route table it's attached to.** Public subnets are tied to the public route table, whose `0.0.0.0/0` route points at the **Internet Gateway**. Private subnets are tied to the private route table, whose `0.0.0.0/0` points at the **NAT Gateway**. That one association is what makes them public vs private.
+2. **Public-address-on-launch.** Public subnets set `map_public_ip_on_launch = true`; private ones don't.
+On top of that, tags label them for Kubernetes: public subnets carry `kubernetes.io/role/elb` (put public load balancers here) and private carry `kubernetes.io/role/internal-elb`. Our worker machines and the database live in the **private** subnets (internal addresses only, unreachable from the internet); only the internet-facing load balancer lives in the **public** subnets.
+
+**Where & when it's implemented**
+- `portfolio/infra/modules/networking/main.tf`:
+  - `aws_subnet.public` — `map_public_ip_on_launch = true`, tag `kubernetes.io/role/elb = 1`.
+  - `aws_subnet.private` — no public address, tag `kubernetes.io/role/internal-elb = 1`.
+  - `aws_route_table.public` — route `0.0.0.0/0 → aws_internet_gateway.main`; `aws_route_table_association.public` ties it to the 3 public subnets.
+  - `aws_route_table.private` — route `0.0.0.0/0 → aws_nat_gateway.main`; `aws_route_table_association.private` ties it to the 3 private subnets.
+- The **association** is the deciding factor — a subnet with no route-table association silently falls back to the VPC's default route table, so getting this wiring right is what actually makes the public/private split real.
+- When: created at `terraform apply`, rebuilt daily.
+
+---------------
+
+## ArgoCD Lifecycle
+
+**What it is** — ArgoCD is software we run inside the cluster (a set of controller pods in the `argocd` area). Its one job: keep the cluster matching what's written in our gitops git repo. It's the delivery half of the system — git is the single source of truth for what *should* be running, and ArgoCD continuously makes reality match it. The "lifecycle" is the loop it runs forever: read git → compare to the live cluster → apply any difference → repeat.
+- Analogy: ArgoCD is a tireless caretaker holding a master blueprint (git). It constantly walks the building (the cluster) checking everything matches the blueprint; if a wall's been moved or a room's gone missing, it puts it back — and it never improvises, it only ever builds what's on the blueprint.
+
+**How it works**
+- Terraform installs ArgoCD and **one** starter Application called the "root app" (ArgoCD can't start itself — until something points it at the repo, nothing is watching).
+- The root app points at the gitops repo's `apps/` folder, which holds one small **Application** file per component (cert-manager, secrets, ingress, monitoring, logging, the i-do app, …).
+- ArgoCD reads each Application file and applies that component's config from git into the cluster, in a deliberate order (it calls the ordering "sync waves").
+- From then on ArgoCD **continuously compares** what git says (the desired state) against what's actually live in the cluster — every few minutes, and whenever a new commit lands.
+- If they differ, ArgoCD **syncs**: it applies the change so the cluster matches git again.
+- Two automatic behaviours: **self-heal** (if someone changes the cluster by hand, ArgoCD reverts it back to git) and **prune** (if something is deleted from git, ArgoCD deletes it from the cluster). A failed sync is retried with growing back-off.
+
+**In our project** — ArgoCD is how *everything* above the bare cluster gets deployed — we never `kubectl apply` by hand. Terraform owns both the install and the **root app** (it has to: nothing watches the repo until that first Application exists — this is the "app-of-apps" pattern). The root app fans out to the child Applications in `apps/`: cert-manager, external-secrets (ESO), ingress-nginx, the monitoring stack, the EFK logging trio, storage, and the i-do app itself. Every child Application runs with `prune: true` + `selfHeal: true`, so the cluster can never quietly drift from git — a hand-edit is reverted, a deleted file is removed. To ship a new app version, Jenkins commits a new image tag to the gitops repo and ArgoCD rolls it out — no manual deploy. A direct consequence of self-heal: you **can't** fix a problem with a live `kubectl` change (ArgoCD just reverts it) — the correct fix is a git commit. That's exactly why Nexara remediates by committing a **git revert**, not by patching the cluster live.
+
+**Where & when it's implemented**
+- ArgoCD install + root app: `portfolio/infra/modules/argocd/main.tf` — a Helm install of ArgoCD plus the root/app-of-apps (via the `argocd-apps` Helm chart); the gitops repo URL + branch it tracks are Terraform variables. Created by Terraform at cluster bring-up, before any app exists.
+- Child Applications: `portfolio/gitops/apps/*.yaml` — one `kind: Application` per component (`i-do.yaml`, `cert-manager.yaml`, `external-secrets.yaml`, `ingress-nginx.yaml`, `kube-prometheus-stack.yaml`, `elasticsearch.yaml`/`fluent-bit.yaml`/`kibana.yaml`, `storage.yaml`, `cert-backup.yaml`, the `-config` apps).
+- Sync policy (e.g. `apps/i-do.yaml`): `automated: { prune: true, selfHeal: true }`, `syncOptions: CreateNamespace=true`, `retry: limit 5` (15s back-off, doubling, up to 5m).
+- Ordering: sync-wave annotations across the manifests (e.g. the ESO store at wave -2, the app secret at wave -1).
+- When: bootstrapped on every daily cluster rebuild (Terraform → ArgoCD → it syncs everything in), then reconciling continuously, and on every new gitops commit (e.g. an image-tag bump from Jenkins).
+
+---------------
+
+## Security Groups (AWS)
+
+**What it is** — A security group is an AWS config object — a **per-machine firewall** that AWS enforces on the traffic going in and out of one specific thing (an EC2 server, a load balancer, etc.). It's not a program; AWS applies the rules for you. Two key traits: it's **allow-only** (you list what's permitted; everything not listed is blocked), and it's **stateful** (if you allow a request in, the reply is automatically allowed back out — you don't write a matching outbound rule).
+- Difference from the subnet/route-table stuff: route tables decide *where* traffic is allowed to go; a security group decides *who* is allowed to talk to a specific machine, and on which port.
+- Analogy: a security group is the guest list on one room's door. The bouncer (AWS) only lets in names on the list and turns everyone else away; each machine can have its own list.
+
+**How it works**
+- You attach a security group to a machine; by default it blocks all incoming traffic.
+- You add **inbound allow-rules**, e.g. "allow TCP port 8001 from this one IP address."
+- You add outbound rules too (often just "allow everything out").
+- AWS checks every packet against the rules — it's allowed if a rule matches, dropped otherwise.
+- Because it's stateful, the reply to an allowed incoming request is automatically allowed back out.
+- To change who can reach a machine, you add or remove rules — no restart needed.
+
+**In our project** — The **EKS cluster and its worker machines** use **EKS-managed security groups** — AWS auto-creates them when the cluster is built, so we don't hand-write any. (Known gap: the cluster's control API is currently reachable from *any* IP — `endpoint_public_access = true` with no IP allow-list yet; the code notes it should be tightened once the operator's IP is fixed.) The one security group **we actively manage** is the **Nexara box's** (`sg-0b7f9e38af950966e`, in the separate personal AWS account). Nexara's backend listens on port 8001, and we keep its door deliberately narrow — only two source addresses are allowed in on 8001:
+- The **cluster's outbound address** (its NAT), so the i-do cluster's alert system can POST a webhook to Nexara when something breaks. That address changes on every cluster rebuild, so a bring-up script revokes yesterday's rule and adds today's.
+- **Uri's home IP**, so he can reach the Nexara UI. Refreshed whenever his IP changes.
+So instead of exposing Nexara to the whole internet, only those two known sources can reach it, and the daily refresh keeps the cluster's rule pointing at the right (changing) address.
+
+**Where & when it's implemented**
+- EKS endpoint access: `portfolio/infra/modules/cluster/main.tf` `vpc_config` — `endpoint_private_access = true`, `endpoint_public_access = true` (comment: tighten later via `public_access_cidrs`). The cluster/node security groups are EKS-auto-created — there are **no** `aws_security_group` resources in our Terraform.
+- Nexara box security group: `sg-0b7f9e38af950966e` (personal account, `us-east-1`). Its rules are managed by scripts, not Terraform:
+  - `nexara/ops/reconnect.sh` — each bring-up: revokes the stale "nat" rule on port 8001 and authorizes today's cluster outbound IP (`$nat_ip/32`), then verifies it (warns if the webhook rule doesn't match today's NAT).
+  - `nexara/ops/refresh-my-ip.sh` — updates the home-IP rule to the current IP.
+- When: the cluster-webhook rule is refreshed on **every daily bring-up** (the cluster's outbound IP changes each rebuild); the home-IP rule whenever Uri's IP changes. The security group itself persists — the Nexara box isn't destroyed nightly.
+
+---------------
+
+## Storage Class
+
+**What it is** — A StorageClass is a Kubernetes config object — a **recipe for making disks on demand**. It's not a program; it just names *how* a disk should be created when something asks for one: which driver to use and what type of disk. When a pod requests storage, Kubernetes reads the StorageClass to know how to actually produce the disk. A cluster can have several classes (fast SSD, cheap bulk, etc.); ours has just one, marked the default.
+- Analogy: a StorageClass is a menu item at a print shop — "A3, glossy, double-sided." Nobody keeps a stack of those pre-made; when you order one, the shop knows the recipe and makes it on the spot. The StorageClass is the recipe, not the paper.
+
+**How it works**
+- We define a StorageClass that names the driver which makes disks (the EBS CSI driver — AWS's disk-maker, running as helper pods in the cluster) and the disk type (`gp3`).
+- A pod asks for storage by referencing this class by name (`gp3`) — or, since ours is the default, by not naming any class at all.
+- The class is set to **wait until a pod actually needs the disk** before making it, so the disk is created in the same data-centre building as the pod (otherwise it couldn't attach).
+- When that moment comes, Kubernetes tells the named driver to create a real AWS disk of that type and the requested size.
+- The class also fixes two policies up front: the disk **can be grown later** if needed, and it is **deleted when the request that owns it is deleted**.
+
+**In our project** — We run exactly one StorageClass, **`gp3`**, marked the cluster's default. It makes real **AWS gp3 disks** (EBS) through the EBS CSI driver. The one consumer is the in-cluster **Postgres database**, whose storage request uses `gp3`, so it gets a real disk that survives the pod restarting. The "wait until a pod needs it" setting puts the disk in the same building as the Postgres pod so it can attach. `reclaimPolicy: Delete` fits our daily-rebuild model — when the cluster is torn down each night the disk goes with it, and Postgres is rebuilt empty each morning (seed data is reloaded by the migrate Job, not kept on disk). We chose **gp3** over the older gp2 because gp3 is cheaper and faster by default. The class is gitops-managed and comes up early, so storage is ready before the database needs it. (For comparison, the monitoring and logging stacks deliberately use throwaway in-memory storage and don't touch this class at all.)
+
+**Where & when it's implemented**
+- The class: `portfolio/gitops/storage/gp3-storageclass.yaml` — `StorageClass gp3`, marked default (`storageclass.kubernetes.io/is-default-class: "true"`), provisioner `ebs.csi.aws.com`, `type: gp3`, "wait until a pod needs it" (`volumeBindingMode: WaitForFirstConsumer`), `allowVolumeExpansion: true`, `reclaimPolicy: Delete`. Applied by ArgoCD (the `storage` app).
+- The driver it names: `portfolio/infra/main.tf` — `aws_eks_addon.ebs_csi` (`aws-ebs-csi-driver`), allowed to create AWS disks via the borrowed permission set `module.irsa.ebs_csi_role_arn`; installed at cluster bring-up.
+- Who uses it: `portfolio/gitops/prod/i-do/charts/postgresql/templates/statefulset.yaml` — the Postgres storage request names this class.
+- When: created at bring-up (ArgoCD `storage` app), before the database; a real disk is only made the moment a pod that uses the class is scheduled.
+

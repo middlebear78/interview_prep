@@ -44,3 +44,31 @@ Questions scored sufficient / bad / not-attempted by `/exam-coach`, grouped by s
 - [not attempted] Q5
 - [not attempted] Q6
 - [not attempted] Q7
+
+## Networking & Security
+- [not attempted] Q1
+- [not attempted] Q2
+- [not attempted] Q3
+- [not attempted] Q4
+- [not attempted] Q5
+- [not attempted] Q6
+- [not attempted] Q7
+- [not attempted] Q8
+- [not attempted] Q9
+
+## AWS
+- [sufficient] Q2
+- [not attempted] Q3
+- [not attempted] Q4
+- [not attempted] Q5
+- [not attempted] Q6
+- [not attempted] Q7
+- [not attempted] Q8
+- [not attempted] Q9
+- [not attempted] Advanced Q1
+- [not attempted] Advanced Q2
+- [not attempted] Advanced Q3
+- [not attempted] Advanced Q4
+- [not attempted] Advanced Q5
+- [not attempted] Advanced Q6
+- [not attempted] Advanced Q7
